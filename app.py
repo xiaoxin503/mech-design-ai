@@ -8,6 +8,29 @@ from openai import OpenAI
 
 st.set_page_config(page_title="机械设计 AI 助手", page_icon="⚙️", layout="centered")
 
+
+# ---------- 访问密码（可选）：在 Streamlit Cloud 的 Secrets 里配置 APP_PASSWORD 才生效 ----------
+def _get_secret(name):
+    try:
+        return st.secrets[name]
+    except Exception:
+        return None
+
+
+_APP_PWD = _get_secret("APP_PASSWORD")
+if _APP_PWD and not st.session_state.get("authed"):
+    st.title("🔒 机械设计 AI 助手")
+    st.caption("这个应用设置了访问密码。")
+    pwd_in = st.text_input("请输入访问密码", type="password", key="gate_pwd")
+    if st.button("进入", key="gate_btn"):
+        if pwd_in == _APP_PWD:
+            st.session_state.authed = True
+            st.rerun()
+        else:
+            st.error("密码不对，请重试。")
+    st.stop()
+
+
 if "calc_records" not in st.session_state:
     st.session_state.calc_records = []
 
@@ -19,8 +42,14 @@ def add_record(title, params, result):
     )
 
 
+def fmt_val(v):
+    if isinstance(v, dict):
+        return "；".join(f"{k}: {vv}" for k, vv in v.items())
+    return str(v)
+
+
 def show_result(result):
-    st.table([{"项目": k, "结果": str(v)} for k, v in result.items()])
+    st.table([{"项目": k, "结果": fmt_val(v)} for k, v in result.items()])
 
 
 # ---------- 工具1：齿轮几何参数 ----------
@@ -207,6 +236,8 @@ SYSTEM = (
     "你是一位资深机械设计工程师。凡是涉及齿轮几何参数、扭矩、轴径、平键、轴承寿命的计算，"
     "必须调用对应工具，不允许自己口算。工具已内置常用工程假设（如材料 A0 值、静载许用应力），"
     "只要用户给出工具所需的基本参数就直接调用，不要先追问材料或工况。信息实在不足时再向用户确认。"
+    "用户要做整套课程设计、一键设计，或给出功率/转速/传动比让你设计传动方案时，"
+    "必须调用 course_design 工具（plan 可选“单级”或“两级带传动”），再用简短中文总结关键结果。"
     "回答简洁，用中文，并提醒估算结果的适用范围。"
 )
 
@@ -275,7 +306,7 @@ def build_docx_bytes():
         for k, v in rec["result"].items():
             row = table.add_row().cells
             row[0].text = str(k)
-            row[1].text = str(v)
+            row[1].text = fmt_val(v)
 
     buf = io.BytesIO()
     doc.save(buf)
@@ -409,6 +440,139 @@ def run_wizard(P, n1, i_want, shaft_mat, gear_mat, bearing_C, life_target):
     }
 
 
+def run_wizard_two_stage(P, n0, i_total, shaft_mat, gear_mat, bearing_C, life_target, i_belt=2.0):
+    """两级展开式圆柱齿轮减速器 + V带传动：分配传动比，依次算两级齿轮、三根轴、键、轴承。"""
+    ETA_BELT = 0.96
+    ETA_BEARING = 0.99
+    ETA_STAGE = 0.97
+
+    i_gear_total = i_total / i_belt
+    i_low = math.sqrt(i_gear_total / 1.3)
+    i_high = 1.3 * i_low
+    z1 = Z1_DEFAULT
+    z2h = max(Z_MIN, int(round(z1 * i_high)))
+    z2l = max(Z_MIN, int(round(z1 * i_low)))
+    i_high_act = z2h / z1
+    i_low_act = z2l / z1
+    i_total_act = i_belt * i_high_act * i_low_act
+
+    nI = n0 / i_belt
+    nII = nI / i_high_act
+    nIII = nII / i_low_act
+    P1 = P * ETA_BELT * ETA_BEARING
+    P2 = P1 * ETA_STAGE * ETA_BEARING
+    P3 = P2 * ETA_STAGE * ETA_BEARING
+    T1 = 9550000.0 * P1 / nI
+    T2 = 9550000.0 * P2 / nII
+    T3 = 9550000.0 * P3 / nIII
+
+    gd_h = gear_design(T1, i_high_act, gear_mat)
+    gd_l = gear_design(T2, i_low_act, gear_mat)
+
+    sI = zhou_jing(P1, nI, shaft_mat)
+    sII = zhou_jing(P2, nII, shaft_mat)
+    sIII = zhou_jing(P3, nIII, shaft_mat)
+    dI = int(math.ceil(sI["估算最小轴径d_mm"] * 1.05 / 5) * 5)
+    dII = int(math.ceil(sII["估算最小轴径d_mm"] * 1.10 / 5) * 5)   # 中间轴两个键槽 +10%
+    dIII = int(math.ceil(sIII["估算最小轴径d_mm"] * 1.05 / 5) * 5)
+
+    keyI = ping_jian(dI, T1)
+    keyII = ping_jian(dII, T2)
+    keyIII = ping_jian(dIII, T3)
+
+    # 轴承受力估算（简化：Ft=2T/d，Fr=Ft·tan20°，当量动载荷≈1.5×径向力）
+    Ft_h = 2 * T1 / gd_h["小齿轮分度圆d1_mm"]
+    Fr_h = Ft_h * math.tan(math.radians(20))
+    Ft_l = 2 * T2 / gd_l["小齿轮分度圆d1_mm"]
+    Fr_l = Ft_l * math.tan(math.radians(20))
+    PbI = 1.5 * Fr_h / 1000.0
+    PbII = 1.5 * (Fr_h + Fr_l) / 1000.0
+    PbIII = 1.5 * Fr_l / 1000.0
+    brgI = zhoucheng_shouming(bearing_C, PbI, nI, "球轴承")
+    brgII = zhoucheng_shouming(bearing_C, PbII, nII, "球轴承")
+    brgIII = zhoucheng_shouming(bearing_C, PbIII, nIII, "球轴承")
+
+    return {
+        "传动比分配": {
+            "总传动比i_total": i_total,
+            "V带传动比i_belt": i_belt,
+            "减速器总传动比i_gear": round(i_gear_total, 3),
+            "高速级传动比i1（设计）": round(i_high, 3),
+            "低速级传动比i2（设计）": round(i_low, 3),
+            "高速级传动比i1（实际）": round(i_high_act, 3),
+            "低速级传动比i2（实际）": round(i_low_act, 3),
+            "总传动比（实际）": round(i_total_act, 3),
+            "输出转速nIII_rpm": round(nIII, 2),
+            "说明": "按展开式布置取 i1≈1.3·i2 使两级大齿轮直径接近；V带传动比可调",
+        },
+        "各轴参数": {
+            "轴I转速rpm": round(nI, 2), "轴I功率kW": round(P1, 3), "轴I扭矩Nm": round(T1 / 1000, 2),
+            "轴II转速rpm": round(nII, 2), "轴II功率kW": round(P2, 3), "轴II扭矩Nm": round(T2 / 1000, 2),
+            "轴III转速rpm": round(nIII, 2), "轴III功率kW": round(P3, 3), "轴III扭矩Nm": round(T3 / 1000, 2),
+            "假定效率": "带0.96，每级齿轮0.97，每对轴承0.99",
+        },
+        "高速级齿轮": gd_h,
+        "低速级齿轮": gd_l,
+        "轴径估算": {
+            "轴I最小估算d_mm": sI["估算最小轴径d_mm"], "轴I取用d_mm": dI,
+            "轴II最小估算d_mm": sII["估算最小轴径d_mm"], "轴II取用d_mm": dII,
+            "轴III最小估算d_mm": sIII["估算最小轴径d_mm"], "轴III取用d_mm": dIII,
+            "说明": "轴I/III单键槽增大5%，轴II两个键槽增大10%，取5mm整数倍；需按弯扭合成复核",
+        },
+        "平键（轴I 高速小齿轮）": keyI,
+        "平键（轴II 高速大齿轮/低速小齿轮）": keyII,
+        "平键（轴III 低速大齿轮）": keyIII,
+        "轴承寿命（轴I）": {
+            "径向力Fr_N": round(Fr_h, 1), "当量动载荷P_kN": round(PbI, 3), **brgI,
+            "目标寿命h": life_target,
+            "是否满足目标寿命": "是" if brgI["L10h_小时"] >= life_target else "否",
+        },
+        "轴承寿命（轴II）": {
+            "径向力Fr_N": round(Fr_h + Fr_l, 1), "当量动载荷P_kN": round(PbII, 3), **brgII,
+            "目标寿命h": life_target,
+            "是否满足目标寿命": "是" if brgII["L10h_小时"] >= life_target else "否",
+        },
+        "轴承寿命（轴III）": {
+            "径向力Fr_N": round(Fr_l, 1), "当量动载荷P_kN": round(PbIII, 3), **brgIII,
+            "目标寿命h": life_target,
+            "是否满足目标寿命": "是" if brgIII["L10h_小时"] >= life_target else "否",
+        },
+    }
+
+
+def course_design(P, n1, i, plan="单级", shaft_mat="45钢", gear_mat="45钢（调质）",
+                  bearing_C=19.5, life_target=20000, i_belt=2.0):
+    """给 AI 用的“一键设计”工具：plan 选 '单级' 或 '两级带传动'。"""
+    if "两级" in str(plan):
+        return run_wizard_two_stage(P, n1, i, shaft_mat, gear_mat, bearing_C, life_target, i_belt)
+    return run_wizard(P, n1, i, shaft_mat, gear_mat, bearing_C, life_target)
+
+
+FUNCS["course_design"] = course_design
+tools.append({
+    "type": "function",
+    "function": {
+        "name": "course_design",
+        "description": "一键完成机械设计课程设计：单级圆柱齿轮减速器，或两级展开式圆柱齿轮减速器+V带传动。输入功率kW、输入/电机转速r/min、总传动比，返回传动比分配、各轴参数、两级齿轮设计、轴径、平键、轴承寿命。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "P": {"type": "number", "description": "输入功率，kW"},
+                "n1": {"type": "number", "description": "输入/电机转速，r/min"},
+                "i": {"type": "number", "description": "总传动比"},
+                "plan": {"type": "string", "description": "传动方案", "enum": ["单级", "两级带传动"]},
+                "shaft_mat": {"type": "string", "description": "轴材料", "enum": ["45钢", "40Cr", "Q235"]},
+                "gear_mat": {"type": "string", "description": "齿轮材料", "enum": ["45钢（调质）", "40Cr（调质）"]},
+                "bearing_C": {"type": "number", "description": "轴承基本额定动载荷，kN，默认19.5"},
+                "life_target": {"type": "number", "description": "目标轴承寿命，h，默认20000"},
+                "i_belt": {"type": "number", "description": "两级方案中的V带传动比，默认2.0"},
+            },
+            "required": ["P", "n1", "i"],
+        },
+    },
+})
+
+
 # ================= 访问者自己的 API Key（服务器不保存任何人的 Key） =================
 if "api_key" not in st.session_state:
     st.session_state.api_key = None
@@ -533,51 +697,54 @@ with tab_calc:
 
 with tab_wizard:
     st.caption(
-        "输入功率、转速、传动比，一键跑完：总体参数 → 齿轮设计 → 轴径 → 平键 → 轴承寿命，"
-        "每一步都会自动写入左侧『计算书』，可导出 Word。"
+        "输入功率、转速、传动比，一键跑完整套设计。两种方案：单级圆柱齿轮减速器，或"
+        "两级展开式减速器 + V带传动（含传动比分配）。每一步都会自动写入左侧『计算书』，可导出 Word。"
     )
     w1, w2, w3, w4 = st.columns(4)
-    Pw = w1.number_input("输入功率 P（kW）", min_value=0.01, value=4.0, step=0.1, key="w_p")
-    n1w = w2.number_input("输入转速 n1（r/min）", min_value=1.0, value=960.0, step=10.0, key="w_n")
-    iw = w3.number_input("要求传动比 i", min_value=0.5, value=3.0, step=0.1, key="w_i")
-    lifew = w4.number_input("目标轴承寿命（h）", min_value=1000, value=20000, step=1000, key="w_life")
-    w5, w6, w7 = st.columns(3)
+    plan = w1.selectbox(
+        "传动方案",
+        ["单级圆柱齿轮减速器", "两级展开式减速器 + V带传动"],
+        key="w_plan",
+    )
+    Pw = w2.number_input("输入功率 P（kW）", min_value=0.01, value=4.0, step=0.1, key="w_p")
+    n1w = w3.number_input("输入转速 n1（r/min）", min_value=1.0, value=960.0, step=10.0, key="w_n")
+    iw = w4.number_input("要求总传动比 i", min_value=0.5, value=3.0, step=0.1, key="w_i")
+    w5, w6, w7, w8 = st.columns(4)
     shaft_mat = w5.selectbox("轴材料", ["45钢", "40Cr", "Q235"], key="w_shaft")
     gear_mat = w6.selectbox("齿轮材料", ["45钢（调质）", "40Cr（调质）"], key="w_gear")
     Cb = w7.number_input("轴承基本额定动载荷 C（kN）", min_value=1.0, value=19.5, step=0.5, key="w_c")
+    lifew = w8.number_input("目标轴承寿命（h）", min_value=1000, value=20000, step=1000, key="w_life")
+    i_belt = 2.0
+    if "两级" in plan:
+        i_belt = st.number_input(
+            "V带传动比 i_belt（1.5~3 常用）", min_value=1.0, max_value=5.0, value=2.0, step=0.1, key="w_ibelt"
+        )
     st.caption(
-        "简化假定：φa=0.8、K=1.3、Z_H=2.5、Z_E=189.8、YFa·YSa=4.2、传动效率0.97、"
+        "简化假定：φa=0.8、K=1.3、Z_H=2.5、Z_E=189.8、YFa·YSa=4.2、"
+        "单级效率0.97；两级方案效率按带0.96/每级齿轮0.97/每对轴承0.99、"
         "轴承当量动载荷≈1.5×径向力、许用应力按材料常用值假定。结果仅作课程设计初稿，最终以教材/规范为准。"
     )
     if st.button("🚀 一键完成课程设计", key="btn_wizard"):
-        res = run_wizard(Pw, n1w, iw, shaft_mat, gear_mat, Cb, lifew)
-        add_record(
-            "课程设计·总体参数",
-            {"输入功率P(kW)": Pw, "输入转速n1(r/min)": n1w, "要求传动比i": iw},
-            res["总体参数"],
-        )
-        add_record(
-            "课程设计·齿轮设计",
-            {"齿轮材料": gear_mat, "小齿轮齿数z1": 24, "大齿轮齿数z2": res["齿轮设计"]["大齿轮齿数z2"],
-             "模数m(mm)": res["齿轮设计"]["模数m_mm"]},
-            res["齿轮设计"],
-        )
-        add_record("课程设计·轴径估算", {"轴材料": shaft_mat, "输入功率P(kW)": Pw, "输入转速n1(r/min)": n1w}, res["轴径估算"])
-        add_record("课程设计·平键（输入轴）", {"输入轴取用d(mm)": res["轴径估算"]["输入轴取用d_mm"]}, res["平键（输入轴）"])
-        add_record("课程设计·平键（输出轴）", {"输出轴取用d(mm)": res["轴径估算"]["输出轴取用d_mm"]}, res["平键（输出轴）"])
-        add_record("课程设计·轴承寿命（输入轴）", {"轴承C(kN)": Cb, "转速n1(r/min)": n1w, "目标寿命h": lifew}, res["轴承寿命（输入轴，球轴承）"])
-        add_record("课程设计·轴承寿命（输出轴）", {"轴承C(kN)": Cb, "目标寿命h": lifew}, res["轴承寿命（输出轴，球轴承）"])
+        if "两级" in plan:
+            res = run_wizard_two_stage(Pw, n1w, iw, shaft_mat, gear_mat, Cb, lifew, i_belt)
+        else:
+            res = run_wizard(Pw, n1w, iw, shaft_mat, gear_mat, Cb, lifew)
         st.session_state.res_wizard = res
+        params = {
+            "传动方案": plan, "输入功率P(kW)": Pw, "输入转速n1(r/min)": n1w,
+            "要求总传动比i": iw, "轴材料": shaft_mat, "齿轮材料": gear_mat,
+            "轴承C(kN)": Cb, "目标寿命h": lifew,
+        }
+        if "两级" in plan:
+            params["V带传动比"] = i_belt
+        for title, data in res.items():
+            add_record(f"课程设计·{title}", params, data)
 
     if "res_wizard" in st.session_state:
         rw = st.session_state.res_wizard
-        for title in [
-            "总体参数", "齿轮设计", "轴径估算",
-            "平键（输入轴）", "平键（输出轴）",
-            "轴承寿命（输入轴，球轴承）", "轴承寿命（输出轴，球轴承）",
-        ]:
+        for title, data in rw.items():
             st.markdown(f"**{title}**")
-            show_result(rw[title])
+            show_result(data)
 
 with tab_ai:
     if not st.session_state.api_key:
