@@ -1,10 +1,26 @@
+import io
 import json
 import math
+from datetime import datetime
 
 import streamlit as st
 from openai import OpenAI
 
 st.set_page_config(page_title="机械设计 AI 助手", page_icon="⚙️", layout="centered")
+
+if "calc_records" not in st.session_state:
+    st.session_state.calc_records = []
+
+
+def add_record(title, params, result):
+    """把一次计算记入『计算书』，供导出 Word 用。"""
+    st.session_state.calc_records.append(
+        {"title": title, "params": dict(params), "result": dict(result)}
+    )
+
+
+def show_result(result):
+    st.table([{"项目": k, "结果": str(v)} for k, v in result.items()])
 
 
 # ---------- 工具1：齿轮几何参数 ----------
@@ -224,6 +240,7 @@ def ask_ai(messages, api_key):
                 name = call.function.name
                 calls.append((name, args))
                 result = FUNCS[name](**args)
+                add_record(f"AI 调用：{name}", args, result)
                 messages.append({
                     "role": "tool",
                     "tool_call_id": call.id,
@@ -234,6 +251,37 @@ def ask_ai(messages, api_key):
         return msg.content, calls
 
 
+def build_docx_bytes():
+    """把计算书拼成 Word 文档，返回字节流。"""
+    from docx import Document
+
+    doc = Document()
+    doc.add_heading("机械设计计算书", 0)
+    doc.add_paragraph(f"生成时间：{datetime.now():%Y-%m-%d %H:%M}")
+
+    records = st.session_state.get("calc_records", [])
+    if not records:
+        doc.add_paragraph("（暂无计算记录）")
+    for i, rec in enumerate(records, 1):
+        doc.add_heading(f"{i}. {rec['title']}", level=1)
+        doc.add_paragraph("输入参数：")
+        for k, v in rec["params"].items():
+            doc.add_paragraph(f"{k}：{v}", style="List Bullet")
+        doc.add_paragraph("计算结果：")
+        table = doc.add_table(rows=1, cols=2)
+        table.style = "Table Grid"
+        table.rows[0].cells[0].text = "项目"
+        table.rows[0].cells[1].text = "结果"
+        for k, v in rec["result"].items():
+            row = table.add_row().cells
+            row[0].text = str(k)
+            row[1].text = str(v)
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
 # ================= 访问者自己的 API Key（服务器不保存任何人的 Key） =================
 if "api_key" not in st.session_state:
     st.session_state.api_key = None
@@ -242,7 +290,7 @@ with st.sidebar:
     st.header("🔑 使用你自己的 API Key")
     st.caption(
         "Key 只保存在本次会话（服务器内存）里：不写入文件、不进代码仓库、"
-        "不显示给其他人。刷新或关闭页面后需要重新填写。"
+        "不显示给其他人。刷新或关闭页面后需要重新填写。免费计算器不用 Key。"
     )
     if not st.session_state.api_key:
         key_input = st.text_input(
@@ -281,33 +329,127 @@ with st.sidebar:
             st.session_state.pop("messages", None)
             st.rerun()
 
+    st.divider()
+    st.subheader(f"📝 计算书（{len(st.session_state.calc_records)} 条）")
+    st.caption("免费计算器算一次、AI 问答里调一次工具，都会自动记录到这里，可导出 Word。")
+    if st.session_state.calc_records:
+        try:
+            st.download_button(
+                "⬇️ 导出 Word 计算书 (.docx)",
+                data=build_docx_bytes(),
+                file_name="机械设计计算书.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                use_container_width=True,
+            )
+        except ImportError:
+            st.error("导出 Word 需要先安装 python-docx：pip install python-docx，并把 python-docx 加进 requirements.txt。")
+        if st.button("🗑️ 清空计算书"):
+            st.session_state.calc_records = []
+            st.rerun()
+    else:
+        st.caption("还没有记录。")
+
 st.title("⚙️ 机械设计 AI 助手")
-st.caption("齿轮 · 扭矩 · 轴径 · 平键 · 轴承寿命 ｜ 计算由内置工具完成")
+st.caption("齿轮 · 扭矩 · 轴径 · 平键 · 轴承寿命 ｜ 免费计算器不用 Key，AI 问答用你自己的 Key")
 
-if not st.session_state.api_key:
-    st.info("👈 请先在左侧输入你自己的 DeepSeek API Key，验证通过后即可提问。")
-    st.stop()
+tab_calc, tab_ai = st.tabs(["🧮 免费计算器（不用 Key）", "💬 AI 问答（填自己的 Key）"])
 
-if "messages" not in st.session_state:
-    st.session_state.messages = [{"role": "system", "content": SYSTEM}]
+with tab_calc:
+    st.caption("直接填参数算，结果会自动记入左侧『计算书』。")
+    tool = st.radio(
+        "选择计算工具",
+        ["齿轮参数", "扭矩", "轴径估算", "平键", "轴承寿命"],
+        horizontal=True,
+        label_visibility="collapsed",
+    )
 
-for m in st.session_state.messages:
-    if m["role"] in ("user", "assistant") and m.get("content"):
-        with st.chat_message(m["role"]):
-            st.write(m["content"])
+    if tool == "齿轮参数":
+        c1, c2 = st.columns(2)
+        m = c1.number_input("模数 m（mm）", min_value=0.1, value=2.0, step=0.1, key="g_m")
+        z = c2.number_input("齿数 z", min_value=4, value=20, step=1, key="g_z")
+        if st.button("计算齿轮参数", key="btn_gear"):
+            r = chi_lun(m, int(z))
+            add_record("齿轮几何参数", {"模数 m (mm)": m, "齿数 z": int(z)}, r)
+            st.session_state.res_gear = r
+        if "res_gear" in st.session_state:
+            show_result(st.session_state.res_gear)
 
-prompt = st.chat_input("输入问题，例如：轴径 20mm，扭矩 40N·m，选什么平键？")
-if prompt:
-    st.session_state.messages.append({"role": "user", "content": prompt})
-    with st.chat_message("user"):
-        st.write(prompt)
-    with st.chat_message("assistant"):
-        with st.spinner("AI 思考中…"):
-            try:
-                answer, calls = ask_ai(st.session_state.messages, st.session_state.api_key)
-            except RuntimeError as e:
-                st.error(str(e))
-                st.stop()
-        for name, args in calls:
-            st.caption(f"🔧 调用工具 {name}（{args}）")
-        st.write(answer)
+    elif tool == "扭矩":
+        c1, c2 = st.columns(2)
+        P = c1.number_input("功率 P（kW）", min_value=0.01, value=4.0, step=0.1, key="t_p")
+        n = c2.number_input("转速 n（r/min）", min_value=1.0, value=960.0, step=10.0, key="t_n")
+        if st.button("计算扭矩", key="btn_torque"):
+            r = niu_ju(P, n)
+            add_record("扭矩计算", {"功率 P (kW)": P, "转速 n (r/min)": n}, r)
+            st.session_state.res_torque = r
+        if "res_torque" in st.session_state:
+            show_result(st.session_state.res_torque)
+
+    elif tool == "轴径估算":
+        c1, c2, c3 = st.columns(3)
+        P = c1.number_input("功率 P（kW）", min_value=0.01, value=4.0, step=0.1, key="s_p")
+        n = c2.number_input("转速 n（r/min）", min_value=1.0, value=960.0, step=10.0, key="s_n")
+        cailiao = c3.selectbox("轴材料", ["45钢", "40Cr", "Q235"], key="s_mat")
+        if st.button("估算轴径", key="btn_shaft"):
+            r = zhou_jing(P, n, cailiao)
+            add_record("轴径估算", {"功率 P (kW)": P, "转速 n (r/min)": n, "材料": cailiao}, r)
+            st.session_state.res_shaft = r
+        if "res_shaft" in st.session_state:
+            show_result(st.session_state.res_shaft)
+            st.caption("按扭转强度初估的最小直径，实际轴径还要考虑键槽、弯矩和结构。")
+
+    elif tool == "平键":
+        c1, c2 = st.columns(2)
+        d = c1.number_input("轴径 d（mm）", min_value=1.0, value=20.0, step=1.0, key="k_d")
+        Tm = c2.number_input("扭矩 T（N·m）", min_value=0.1, value=40.0, step=1.0, key="k_t")
+        if st.button("选平键并校核", key="btn_key"):
+            r = ping_jian(d, Tm * 1000)
+            add_record("平键选择与校核", {"轴径 d (mm)": d, "扭矩 T (N·m)": Tm}, r)
+            st.session_state.res_key = r
+        if "res_key" in st.session_state:
+            show_result(st.session_state.res_key)
+
+    elif tool == "轴承寿命":
+        c1, c2, c3, c4 = st.columns(4)
+        C = c1.number_input("基本额定动载荷 C（kN）", min_value=0.01, value=19.5, step=0.1, key="b_c")
+        Pb = c2.number_input("当量动载荷 P（kN）", min_value=0.01, value=3.0, step=0.1, key="b_p")
+        nb = c3.number_input("转速 n（r/min）", min_value=1.0, value=960.0, step=10.0, key="b_n")
+        lx = c4.selectbox("轴承类型", ["球轴承", "滚子轴承"], key="b_type")
+        if st.button("计算轴承寿命", key="btn_bearing"):
+            r = zhoucheng_shouming(C, Pb, nb, lx)
+            add_record("轴承寿命", {"C (kN)": C, "P (kN)": Pb, "n (r/min)": nb, "轴承类型": lx}, r)
+            st.session_state.res_bearing = r
+        if "res_bearing" in st.session_state:
+            show_result(st.session_state.res_bearing)
+
+with tab_ai:
+    if not st.session_state.api_key:
+        st.info("👈 请先在左侧输入你自己的 DeepSeek API Key。免费计算器不需要 Key，随时可用。")
+    else:
+        if "messages" not in st.session_state:
+            st.session_state.messages = [{"role": "system", "content": SYSTEM}]
+
+        for m in st.session_state.messages:
+            if m["role"] in ("user", "assistant") and m.get("content"):
+                with st.chat_message(m["role"]):
+                    st.write(m["content"])
+
+        with st.form("ai_form", clear_on_submit=True):
+            prompt = st.text_input("输入你的问题", placeholder="例如：轴径 20mm，扭矩 40N·m，选什么平键？")
+            submitted = st.form_submit_button("发送")
+
+        if submitted and prompt.strip():
+            prompt = prompt.strip()
+            st.session_state.messages.append({"role": "user", "content": prompt})
+            with st.chat_message("user"):
+                st.write(prompt)
+            with st.chat_message("assistant"):
+                with st.spinner("AI 思考中…"):
+                    try:
+                        answer, calls = ask_ai(st.session_state.messages, st.session_state.api_key)
+                    except RuntimeError as e:
+                        st.error(str(e))
+                        st.stop()
+                for name, args in calls:
+                    st.caption(f"🔧 调用工具 {name}（{args}）")
+                st.write(answer)
