@@ -1,22 +1,10 @@
 import json
 import math
-import os
+
 import streamlit as st
 from openai import OpenAI
 
 st.set_page_config(page_title="机械设计 AI 助手", page_icon="⚙️", layout="centered")
-
-api_key = os.environ.get("DEEPSEEK_API_KEY")
-if not api_key:
-    try:
-        api_key = st.secrets["DEEPSEEK_API_KEY"]
-    except Exception:
-        api_key = None
-if not api_key:
-    st.error("没有找到 API Key：本地请设置环境变量 DEEPSEEK_API_KEY；云端请在 Secrets 里添加。")
-    st.stop()
-
-client = OpenAI(api_key=api_key, base_url="https://api.deepseek.com")
 
 
 # ---------- 工具1：齿轮几何参数 ----------
@@ -201,20 +189,33 @@ tools = [
 
 SYSTEM = (
     "你是一位资深机械设计工程师。凡是涉及齿轮几何参数、扭矩、轴径、平键、轴承寿命的计算，"
-    "必须调用对应工具，不允许自己口算。信息不全时先向用户确认参数。"
+    "必须调用对应工具，不允许自己口算。工具已内置常用工程假设（如材料 A0 值、静载许用应力），"
+    "只要用户给出工具所需的基本参数就直接调用，不要先追问材料或工况。信息实在不足时再向用户确认。"
     "回答简洁，用中文，并提醒估算结果的适用范围。"
 )
 
 
-def ask_ai(messages):
+def ask_ai(messages, api_key):
+    """用访问者自己的 api_key 调 DeepSeek；Key 只存在于本次会话内存。"""
+    client = OpenAI(api_key=api_key, base_url="https://api.deepseek.com")
     calls = []
     while True:
-        response = client.chat.completions.create(
-            model="deepseek-chat",
-            messages=messages,
-            tools=tools,
-            timeout=30,
-        )
+        try:
+            response = client.chat.completions.create(
+                model="deepseek-chat",
+                messages=messages,
+                tools=tools,
+                timeout=30,
+            )
+        except Exception as e:
+            text = str(e)
+            low = text.lower()
+            if "401" in text or "authentication" in low or "invalid api key" in low or "incorrect api key" in low:
+                raise RuntimeError("你的 API Key 无效或已作废，请更换后重试。")
+            if "402" in text or "insufficient balance" in low:
+                raise RuntimeError("你的 DeepSeek 账户余额不足，请充值后重试。")
+            raise RuntimeError(f"调用 AI 失败：{text}")
+
         msg = response.choices[0].message
         if msg.tool_calls:
             messages.append(msg.model_dump())
@@ -233,8 +234,59 @@ def ask_ai(messages):
         return msg.content, calls
 
 
+# ================= 访问者自己的 API Key（服务器不保存任何人的 Key） =================
+if "api_key" not in st.session_state:
+    st.session_state.api_key = None
+
+with st.sidebar:
+    st.header("🔑 使用你自己的 API Key")
+    st.caption(
+        "Key 只保存在本次会话（服务器内存）里：不写入文件、不进代码仓库、"
+        "不显示给其他人。刷新或关闭页面后需要重新填写。"
+    )
+    if not st.session_state.api_key:
+        key_input = st.text_input(
+            "DeepSeek API Key",
+            type="password",
+            placeholder="sk-...",
+            help="到 platform.deepseek.com 注册并创建 API Key。",
+        )
+        if st.button("验证并开始"):
+            k = (key_input or "").strip()
+            if not k.startswith("sk-"):
+                st.error("Key 格式不对：应以 sk- 开头。")
+            else:
+                try:
+                    test_client = OpenAI(api_key=k, base_url="https://api.deepseek.com")
+                    test_client.chat.completions.create(
+                        model="deepseek-chat",
+                        messages=[{"role": "user", "content": "hi"}],
+                        max_tokens=1,
+                        timeout=15,
+                    )
+                    st.session_state.api_key = k
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Key 验证失败：{e}")
+        st.divider()
+        st.caption(
+            "还没有 Key？到 **platform.deepseek.com** 注册并充值，"
+            "然后创建 API Key，费用从你自己的账户按量扣。"
+        )
+    else:
+        k = st.session_state.api_key
+        st.success(f"已使用你的 Key：{k[:6]}••••{k[-4:]}")
+        if st.button("退出 / 更换 Key"):
+            st.session_state.api_key = None
+            st.session_state.pop("messages", None)
+            st.rerun()
+
 st.title("⚙️ 机械设计 AI 助手")
-st.caption("齿轮 · 扭矩 · 轴径 · 平键 · 轴承寿命 ｜ DeepSeek 理解问题，计算由本地工具完成")
+st.caption("齿轮 · 扭矩 · 轴径 · 平键 · 轴承寿命 ｜ 计算由内置工具完成")
+
+if not st.session_state.api_key:
+    st.info("👈 请先在左侧输入你自己的 DeepSeek API Key，验证通过后即可提问。")
+    st.stop()
 
 if "messages" not in st.session_state:
     st.session_state.messages = [{"role": "system", "content": SYSTEM}]
@@ -251,7 +303,11 @@ if prompt:
         st.write(prompt)
     with st.chat_message("assistant"):
         with st.spinner("AI 思考中…"):
-            answer, calls = ask_ai(st.session_state.messages)
+            try:
+                answer, calls = ask_ai(st.session_state.messages, st.session_state.api_key)
+            except RuntimeError as e:
+                st.error(str(e))
+                st.stop()
         for name, args in calls:
             st.caption(f"🔧 调用工具 {name}（{args}）")
         st.write(answer)
