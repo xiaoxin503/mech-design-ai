@@ -282,6 +282,133 @@ def build_docx_bytes():
     return buf.getvalue()
 
 
+# ================= 课程设计向导（不用 Key） =================
+GEAR_ALLOW = {
+    "45钢（调质）": {"sigmaH": 530.0, "sigmaF": 250.0},
+    "40Cr（调质）": {"sigmaH": 600.0, "sigmaF": 300.0},
+}
+MODULE_LIST = [1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0]
+PHI_A = 0.8        # 齿宽系数（软齿面对称布置）
+K_LOAD = 1.3       # 载荷系数假定
+Z1_DEFAULT = 24    # 小齿轮齿数
+Z_MIN = 17         # 标准直齿不根切最少齿数
+Y_FA_Y_SA = 4.2    # 小齿轮齿形系数×应力校正系数近似值
+Z_H = 2.5          # 节点区域系数
+Z_E = 189.8        # 弹性系数（钢对钢）
+ETA_TOTAL = 0.97   # 单级圆柱齿轮传动效率（含轴承损失估算）
+
+
+def gear_design(T1_Nmm, i_want, gear_mat):
+    """按齿面接触+齿根弯曲强度，在标准模数表里选最小可用模数。"""
+    z1 = Z1_DEFAULT
+    z2 = max(Z_MIN, int(round(z1 * i_want)))
+    i_act = z2 / z1
+    u = i_act
+    allow = GEAR_ALLOW[gear_mat]
+
+    def check(m):
+        d1 = m * z1
+        a = m * (z1 + z2) / 2.0
+        b2 = max(round(PHI_A * a), 8)
+        sigma_h = Z_H * Z_E * math.sqrt(
+            2 * K_LOAD * T1_Nmm * (u + 1) / (b2 * d1 ** 2 * u)
+        )
+        sigma_f = 2 * K_LOAD * T1_Nmm * Y_FA_Y_SA / (b2 * d1 * m)
+        return d1, a, b2, sigma_h, sigma_f
+
+    ok = None
+    last = None
+    for m in MODULE_LIST:
+        d1, a, b2, sigma_h, sigma_f = check(m)
+        last = (m, d1, a, b2, sigma_h, sigma_f)
+        if sigma_h <= allow["sigmaH"] and sigma_f <= allow["sigmaF"]:
+            ok = last
+            break
+    m, d1, a, b2, sigma_h, sigma_f = ok if ok else last
+    passed = ok is not None
+    return {
+        "材料": gear_mat,
+        "小齿轮齿数z1": z1,
+        "大齿轮齿数z2": z2,
+        "实际传动比i": round(i_act, 3),
+        "模数m_mm": m,
+        "小齿轮分度圆d1_mm": round(d1, 2),
+        "大齿轮分度圆d2_mm": round(m * z2, 2),
+        "中心距a_mm": round(a, 2),
+        "大齿轮齿宽b2_mm": b2,
+        "小齿轮齿宽b1_mm": b2 + 5,
+        "接触应力σH_MPa": round(sigma_h, 1),
+        "许用接触应力MPa": allow["sigmaH"],
+        "齿根弯曲应力σF_MPa": round(sigma_f, 1),
+        "许用弯曲应力MPa": allow["sigmaF"],
+        "结论": "初选满足（按假定系数）" if passed else "最大模数仍不满足，需增大齿宽/换材料",
+    }
+
+
+def run_wizard(P, n1, i_want, shaft_mat, gear_mat, bearing_C, life_target):
+    T1 = 9550000.0 * P / n1
+    gd = gear_design(T1, i_want, gear_mat)
+    i_act = gd["实际传动比i"]
+    n2 = n1 / i_act
+    P2 = P * ETA_TOTAL
+    T2 = 9550000.0 * P2 / n2
+
+    s1 = zhou_jing(P, n1, shaft_mat)
+    s2 = zhou_jing(P2, n2, shaft_mat)
+    d1_sh = int(math.ceil(s1["估算最小轴径d_mm"] * 1.05 / 5) * 5)  # 单键槽增大5%，取5的倍数
+    d2_sh = int(math.ceil(s2["估算最小轴径d_mm"] * 1.05 / 5) * 5)
+    k1 = ping_jian(d1_sh, T1)
+    k2 = ping_jian(d2_sh, T2)
+
+    d1_g = gd["小齿轮分度圆d1_mm"]
+    d2_g = gd["大齿轮分度圆d2_mm"]
+    Ft1 = 2 * T1 / d1_g
+    Fr1 = Ft1 * math.tan(math.radians(20))
+    Pb1 = 1.5 * Fr1 / 1000.0        # 当量动载荷粗略取径向力1.5倍，kN
+    brg1 = zhoucheng_shouming(bearing_C, Pb1, n1, "球轴承")
+    Ft2 = 2 * T2 / d2_g
+    Fr2 = Ft2 * math.tan(math.radians(20))
+    Pb2 = 1.5 * Fr2 / 1000.0
+    brg2 = zhoucheng_shouming(bearing_C, Pb2, n2, "球轴承")
+
+    return {
+        "总体参数": {
+            "输入功率P_kW": P,
+            "输入转速n1_rpm": n1,
+            "要求传动比i": i_want,
+            "实际传动比i": round(i_act, 3),
+            "输出转速n2_rpm": round(n2, 2),
+            "输出功率P2_kW": round(P2, 3),
+            "输入轴扭矩T1_Nm": round(T1 / 1000, 2),
+            "输出轴扭矩T2_Nm": round(T2 / 1000, 2),
+        },
+        "齿轮设计": gd,
+        "轴径估算": {
+            "输入轴最小估算d_mm": s1["估算最小轴径d_mm"],
+            "输入轴取用d_mm": d1_sh,
+            "输出轴最小估算d_mm": s2["估算最小轴径d_mm"],
+            "输出轴取用d_mm": d2_sh,
+            "说明": "按扭转强度初估，考虑单键槽增大5%并取5mm整数倍；实际还要按弯扭合成和结构校核",
+        },
+        "平键（输入轴）": k1,
+        "平键（输出轴）": k2,
+        "轴承寿命（输入轴，球轴承）": {
+            "径向力Fr_N": round(Fr1, 1),
+            "当量动载荷P_kN": round(Pb1, 3),
+            **brg1,
+            "目标寿命h": life_target,
+            "是否满足目标寿命": "是" if brg1["L10h_小时"] >= life_target else "否",
+        },
+        "轴承寿命（输出轴，球轴承）": {
+            "径向力Fr_N": round(Fr2, 1),
+            "当量动载荷P_kN": round(Pb2, 3),
+            **brg2,
+            "目标寿命h": life_target,
+            "是否满足目标寿命": "是" if brg2["L10h_小时"] >= life_target else "否",
+        },
+    }
+
+
 # ================= 访问者自己的 API Key（服务器不保存任何人的 Key） =================
 if "api_key" not in st.session_state:
     st.session_state.api_key = None
@@ -329,30 +456,12 @@ with st.sidebar:
             st.session_state.pop("messages", None)
             st.rerun()
 
-    st.divider()
-    st.subheader(f"📝 计算书（{len(st.session_state.calc_records)} 条）")
-    st.caption("免费计算器算一次、AI 问答里调一次工具，都会自动记录到这里，可导出 Word。")
-    if st.session_state.calc_records:
-        try:
-            st.download_button(
-                "⬇️ 导出 Word 计算书 (.docx)",
-                data=build_docx_bytes(),
-                file_name="机械设计计算书.docx",
-                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                use_container_width=True,
-            )
-        except ImportError:
-            st.error("导出 Word 需要先安装 python-docx：pip install python-docx，并把 python-docx 加进 requirements.txt。")
-        if st.button("🗑️ 清空计算书"):
-            st.session_state.calc_records = []
-            st.rerun()
-    else:
-        st.caption("还没有记录。")
-
 st.title("⚙️ 机械设计 AI 助手")
 st.caption("齿轮 · 扭矩 · 轴径 · 平键 · 轴承寿命 ｜ 免费计算器不用 Key，AI 问答用你自己的 Key")
 
-tab_calc, tab_ai = st.tabs(["🧮 免费计算器（不用 Key）", "💬 AI 问答（填自己的 Key）"])
+tab_calc, tab_wizard, tab_ai = st.tabs(
+    ["🧮 免费计算器（不用 Key）", "🧭 课程设计向导（不用 Key）", "💬 AI 问答（填自己的 Key）"]
+)
 
 with tab_calc:
     st.caption("直接填参数算，结果会自动记入左侧『计算书』。")
@@ -422,6 +531,54 @@ with tab_calc:
         if "res_bearing" in st.session_state:
             show_result(st.session_state.res_bearing)
 
+with tab_wizard:
+    st.caption(
+        "输入功率、转速、传动比，一键跑完：总体参数 → 齿轮设计 → 轴径 → 平键 → 轴承寿命，"
+        "每一步都会自动写入左侧『计算书』，可导出 Word。"
+    )
+    w1, w2, w3, w4 = st.columns(4)
+    Pw = w1.number_input("输入功率 P（kW）", min_value=0.01, value=4.0, step=0.1, key="w_p")
+    n1w = w2.number_input("输入转速 n1（r/min）", min_value=1.0, value=960.0, step=10.0, key="w_n")
+    iw = w3.number_input("要求传动比 i", min_value=0.5, value=3.0, step=0.1, key="w_i")
+    lifew = w4.number_input("目标轴承寿命（h）", min_value=1000, value=20000, step=1000, key="w_life")
+    w5, w6, w7 = st.columns(3)
+    shaft_mat = w5.selectbox("轴材料", ["45钢", "40Cr", "Q235"], key="w_shaft")
+    gear_mat = w6.selectbox("齿轮材料", ["45钢（调质）", "40Cr（调质）"], key="w_gear")
+    Cb = w7.number_input("轴承基本额定动载荷 C（kN）", min_value=1.0, value=19.5, step=0.5, key="w_c")
+    st.caption(
+        "简化假定：φa=0.8、K=1.3、Z_H=2.5、Z_E=189.8、YFa·YSa=4.2、传动效率0.97、"
+        "轴承当量动载荷≈1.5×径向力、许用应力按材料常用值假定。结果仅作课程设计初稿，最终以教材/规范为准。"
+    )
+    if st.button("🚀 一键完成课程设计", key="btn_wizard"):
+        res = run_wizard(Pw, n1w, iw, shaft_mat, gear_mat, Cb, lifew)
+        add_record(
+            "课程设计·总体参数",
+            {"输入功率P(kW)": Pw, "输入转速n1(r/min)": n1w, "要求传动比i": iw},
+            res["总体参数"],
+        )
+        add_record(
+            "课程设计·齿轮设计",
+            {"齿轮材料": gear_mat, "小齿轮齿数z1": 24, "大齿轮齿数z2": res["齿轮设计"]["大齿轮齿数z2"],
+             "模数m(mm)": res["齿轮设计"]["模数m_mm"]},
+            res["齿轮设计"],
+        )
+        add_record("课程设计·轴径估算", {"轴材料": shaft_mat, "输入功率P(kW)": Pw, "输入转速n1(r/min)": n1w}, res["轴径估算"])
+        add_record("课程设计·平键（输入轴）", {"输入轴取用d(mm)": res["轴径估算"]["输入轴取用d_mm"]}, res["平键（输入轴）"])
+        add_record("课程设计·平键（输出轴）", {"输出轴取用d(mm)": res["轴径估算"]["输出轴取用d_mm"]}, res["平键（输出轴）"])
+        add_record("课程设计·轴承寿命（输入轴）", {"轴承C(kN)": Cb, "转速n1(r/min)": n1w, "目标寿命h": lifew}, res["轴承寿命（输入轴，球轴承）"])
+        add_record("课程设计·轴承寿命（输出轴）", {"轴承C(kN)": Cb, "目标寿命h": lifew}, res["轴承寿命（输出轴，球轴承）"])
+        st.session_state.res_wizard = res
+
+    if "res_wizard" in st.session_state:
+        rw = st.session_state.res_wizard
+        for title in [
+            "总体参数", "齿轮设计", "轴径估算",
+            "平键（输入轴）", "平键（输出轴）",
+            "轴承寿命（输入轴，球轴承）", "轴承寿命（输出轴，球轴承）",
+        ]:
+            st.markdown(f"**{title}**")
+            show_result(rw[title])
+
 with tab_ai:
     if not st.session_state.api_key:
         st.info("👈 请先在左侧输入你自己的 DeepSeek API Key。免费计算器不需要 Key，随时可用。")
@@ -453,3 +610,25 @@ with tab_ai:
                 for name, args in calls:
                     st.caption(f"🔧 调用工具 {name}（{args}）")
                 st.write(answer)
+
+# 计算书放在脚本最后渲染：这样刚算完的那次记录，在同一轮就会出现在侧边栏里
+with st.sidebar:
+    st.divider()
+    st.subheader(f"📝 计算书（{len(st.session_state.calc_records)} 条）")
+    st.caption("免费计算器算一次、AI 问答里调一次工具，都会自动记录到这里，可导出 Word。")
+    if st.session_state.calc_records:
+        try:
+            st.download_button(
+                "⬇️ 导出 Word 计算书 (.docx)",
+                data=build_docx_bytes(),
+                file_name="机械设计计算书.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                use_container_width=True,
+            )
+        except ImportError:
+            st.error("导出 Word 需要先安装 python-docx：pip install python-docx，并把 python-docx 加进 requirements.txt。")
+        if st.button("🗑️ 清空计算书"):
+            st.session_state.calc_records = []
+            st.rerun()
+    else:
+        st.caption("还没有记录。")
