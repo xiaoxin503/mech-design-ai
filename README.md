@@ -2,7 +2,7 @@
 
 > 面向机械专业学生的在线设计计算工具：免费计算器 + 课程设计向导 + 会调用计算工具的 AI 问答，结果可一键导出 Word 计算书。
 
-**在线体验：** `https://<在这里填你的应用名>.streamlit.app`（访问密码向作者获取）
+**在线体验：** https://mech-design-ai-gg6hkpcq4pkbkh2qxv84rs.streamlit.app/ （访问密码向作者获取）
 
 ---
 
